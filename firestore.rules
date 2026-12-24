@@ -1,0 +1,347 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures
+// for the Flekx personal fitness Android app (Firestore Enterprise
+// database `flekx-db`). All user data is strictly isolated under
+// `users/{userId}` with owner-only access (`request.auth.uid == userId`).
+//
+// Collection: users
+// Document ID: {userId} (Firebase Auth UID)
+// Fields:
+//   - email: string (required, 1..200 chars, valid email format)
+//   - displayName: string (required, 0..120 chars)
+//   - lastSyncedAt: int (required, >= 0)
+//
+// Collection: users/{userId}/food_logs
+// Document ID: {entryId}
+// Fields:
+//   - localId: int (required, >= 0)
+//   - date: string (required, YYYY-MM-DD, size 10)
+//   - timestamp: int (required, >= 0)
+//   - displayName: string (required, 1..200 chars)
+//   - servingDescription: string (required, 0..160 chars)
+//   - grams: number (required, 0..20000)
+//   - kcal: number (required, 0..50000)
+//   - proteinG: number (required, 0..5000)
+//   - carbsG: number (required, 0..5000)
+//   - fatG: number (required, 0..5000)
+//   - fiberG: number (required, 0..1000)
+//   - mealTag: string (required, 0..60 chars)
+//   - isQuickAdd: bool (required)
+//   - isPartialDayMarker: bool (required)
+//   - updatedAt: int (required, >= 0)
+//
+// Collection: users/{userId}/nutrition_targets
+// Document ID: {targetId}
+// Fields:
+//   - localId: int (required, >= 0)
+//   - effectiveFromDate: string (required, YYYY-MM-DD, size 10)
+//   - goalType: string (required, in ['CUT', 'LEAN_BULK', 'MAINTAIN', 'RECOMP'])
+//   - targetRatePctPerWeek: number (required, -5..5)
+//   - dayType: string (required, in ['DEFAULT', 'TRAINING', 'REST'])
+//   - kcalTarget: number (required, 500..15000)
+//   - proteinG: number (required, 0..1000)
+//   - carbsG: number (required, 0..2000)
+//   - fatG: number (required, 0..1000)
+//   - fiberG: number (required, 0..300)
+//   - source: string (required, in ['ALGORITHM', 'COACH_APPROVED', 'MANUAL'])
+//   - updatedAt: int (required, >= 0)
+//
+// Collection: users/{userId}/daily_metrics
+// Document ID: {date} (YYYY-MM-DD, size 10, must equal data.date)
+// Fields:
+//   - date: string (required, YYYY-MM-DD, size 10, == {date})
+//   - scaleWeightKg: number | null (optional/nullable, 20..400)
+//   - trendWeightKg: number | null (optional/nullable, 20..400)
+//   - estimatedTdeeKcal: number | null (optional/nullable, 500..15000)
+//   - steps: int | null (optional/nullable, 0..200000)
+//   - sleepMinutes: int | null (optional/nullable, 0..1440)
+//   - restingHr: int | null (optional/nullable, 20..220)
+//   - hrvMs: number | null (optional/nullable, 0..500)
+//   - energyScore: int | null (optional/nullable, 1..10)
+//   - sorenessScore: int | null (optional/nullable, 1..10)
+//   - hungerScore: int | null (optional/nullable, 1..10)
+//   - updatedAt: int (required, >= 0)
+//
+// Collection: users/{userId}/workout_sessions
+// Document ID: {sessionId}
+// Fields:
+//   - localId: int (required, >= 0)
+//   - templateId: int | null (optional/nullable, >= 0)
+//   - title: string (required, 1..120 chars)
+//   - startedAt: int (required, >= 0)
+//   - endedAt: int | null (optional/nullable, >= 0)
+//   - bodyweightKg: number | null (optional/nullable, 20..400)
+//   - sessionRpe: number | null (optional/nullable, 1..10)
+//   - readinessScore: int | null (optional/nullable, 1..10)
+//   - notes: string | null (optional/nullable, 0..2000 chars)
+//   - sets: list (required, size <= 200)
+//   - updatedAt: int (required, >= 0)
+//
+// Collection: users/{userId}/coach_memory
+// Document ID: {memoryId}
+// Fields:
+//   - localId: int (required, >= 0)
+//   - category: string (required, in ['GOAL', 'INJURY', 'EQUIPMENT', 'PREFERENCE', 'CONSTRAINT', 'SCHEDULE'])
+//   - content: string (required, 1..1000 chars)
+//   - updatedAt: int (required, >= 0)
+//   - isActive: bool (required)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return isValidString(email, 1, 200) &&
+        email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]{2,}$');
+    }
+
+    // Validates YYYY-MM-DD string format (size 10).
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() == 10 &&
+        dateStr.matches('^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$');
+    }
+
+    function isNonNegInt(val) {
+      return val is int && val >= 0;
+    }
+
+    function isIntInRange(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    function isNumberInRange(val, minVal, maxVal) {
+      return val is number && val >= minVal && val <= maxVal;
+    }
+
+    function isNullableNonNegInt(data, field) {
+      return !(field in data) || data[field] == null ||
+        isNonNegInt(data[field]);
+    }
+
+    function isNullableIntInRange(data, field, minVal, maxVal) {
+      return !(field in data) || data[field] == null ||
+        isIntInRange(data[field], minVal, maxVal);
+    }
+
+    function isNullableNumberInRange(data, field, minVal, maxVal) {
+      return !(field in data) || data[field] == null ||
+        isNumberInRange(data[field], minVal, maxVal);
+    }
+
+    function isNullableString(data, field, minLen, maxLen) {
+      return !(field in data) || data[field] == null ||
+        isValidString(data[field], minLen, maxLen);
+    }
+
+    // ===============================================================
+    // Domain Validators (Applied on both create and update)
+    // ===============================================================
+
+    function isValidUserProfile(data) {
+      let allowed = ['email', 'displayName', 'lastSyncedAt'];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, allowed) &&
+        isValidEmail(data.email) &&
+        isValidString(data.displayName, 0, 120) &&
+        isNonNegInt(data.lastSyncedAt);
+    }
+
+    function isValidFoodLog(data) {
+      let allowed = [
+        'localId', 'date', 'timestamp', 'displayName',
+        'servingDescription', 'grams', 'kcal', 'proteinG',
+        'carbsG', 'fatG', 'fiberG', 'mealTag',
+        'isQuickAdd', 'isPartialDayMarker', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, allowed) &&
+        isNonNegInt(data.localId) &&
+        isValidDateString(data.date) &&
+        isNonNegInt(data.timestamp) &&
+        isValidString(data.displayName, 1, 200) &&
+        isValidString(data.servingDescription, 0, 160) &&
+        isNumberInRange(data.grams, 0, 20000) &&
+        isNumberInRange(data.kcal, 0, 50000) &&
+        isNumberInRange(data.proteinG, 0, 5000) &&
+        isNumberInRange(data.carbsG, 0, 5000) &&
+        isNumberInRange(data.fatG, 0, 5000) &&
+        isNumberInRange(data.fiberG, 0, 1000) &&
+        isValidString(data.mealTag, 0, 60) &&
+        data.isQuickAdd is bool &&
+        data.isPartialDayMarker is bool &&
+        isNonNegInt(data.updatedAt);
+    }
+
+    function isValidNutritionTarget(data) {
+      let allowed = [
+        'localId', 'effectiveFromDate', 'goalType',
+        'targetRatePctPerWeek', 'dayType', 'kcalTarget',
+        'proteinG', 'carbsG', 'fatG', 'fiberG', 'source', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, allowed) &&
+        isNonNegInt(data.localId) &&
+        isValidDateString(data.effectiveFromDate) &&
+        data.goalType is string &&
+        data.goalType in ['CUT', 'LEAN_BULK', 'MAINTAIN', 'RECOMP'] &&
+        isNumberInRange(data.targetRatePctPerWeek, -5, 5) &&
+        data.dayType is string &&
+        data.dayType in ['DEFAULT', 'TRAINING', 'REST'] &&
+        isNumberInRange(data.kcalTarget, 500, 15000) &&
+        isNumberInRange(data.proteinG, 0, 1000) &&
+        isNumberInRange(data.carbsG, 0, 2000) &&
+        isNumberInRange(data.fatG, 0, 1000) &&
+        isNumberInRange(data.fiberG, 0, 300) &&
+        data.source is string &&
+        data.source in ['ALGORITHM', 'COACH_APPROVED', 'MANUAL'] &&
+        isNonNegInt(data.updatedAt);
+    }
+
+    function isValidDailyMetrics(data, docDate) {
+      let allowed = [
+        'date', 'scaleWeightKg', 'trendWeightKg', 'estimatedTdeeKcal',
+        'steps', 'sleepMinutes', 'restingHr', 'hrvMs',
+        'energyScore', 'sorenessScore', 'hungerScore', 'updatedAt'
+      ];
+      let required = ['date', 'updatedAt'];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        isValidDateString(data.date) &&
+        data.date == docDate &&
+        isNullableNumberInRange(data, 'scaleWeightKg', 20, 400) &&
+        isNullableNumberInRange(data, 'trendWeightKg', 20, 400) &&
+        isNullableNumberInRange(data, 'estimatedTdeeKcal', 500, 15000) &&
+        isNullableIntInRange(data, 'steps', 0, 200000) &&
+        isNullableIntInRange(data, 'sleepMinutes', 0, 1440) &&
+        isNullableIntInRange(data, 'restingHr', 20, 220) &&
+        isNullableNumberInRange(data, 'hrvMs', 0, 500) &&
+        isNullableIntInRange(data, 'energyScore', 1, 10) &&
+        isNullableIntInRange(data, 'sorenessScore', 1, 10) &&
+        isNullableIntInRange(data, 'hungerScore', 1, 10) &&
+        isNonNegInt(data.updatedAt);
+    }
+
+    function isValidWorkoutSession(data) {
+      let allowed = [
+        'localId', 'templateId', 'title', 'startedAt', 'endedAt',
+        'bodyweightKg', 'sessionRpe', 'readinessScore', 'notes',
+        'sets', 'updatedAt'
+      ];
+      let required = ['localId', 'title', 'startedAt', 'sets', 'updatedAt'];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        isNonNegInt(data.localId) &&
+        isNullableNonNegInt(data, 'templateId') &&
+        isValidString(data.title, 1, 120) &&
+        isNonNegInt(data.startedAt) &&
+        isNullableNonNegInt(data, 'endedAt') &&
+        isNullableNumberInRange(data, 'bodyweightKg', 20, 400) &&
+        isNullableNumberInRange(data, 'sessionRpe', 1, 10) &&
+        isNullableIntInRange(data, 'readinessScore', 1, 10) &&
+        isNullableString(data, 'notes', 0, 2000) &&
+        data.sets is list &&
+        data.sets.size() <= 200 &&
+        isNonNegInt(data.updatedAt);
+    }
+
+    function isValidCoachMemory(data) {
+      let allowed = ['localId', 'category', 'content', 'updatedAt', 'isActive'];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, allowed) &&
+        isNonNegInt(data.localId) &&
+        data.category is string &&
+        data.category in [
+          'GOAL', 'INJURY', 'EQUIPMENT', 'PREFERENCE', 'CONSTRAINT', 'SCHEDULE'
+        ] &&
+        isValidString(data.content, 1, 1000) &&
+        isNonNegInt(data.updatedAt) &&
+        data.isActive is bool;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      // User profile contains PII (email); strictly owner-only.
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUserProfile(request.resource.data);
+      allow update: if isOwner(userId) && isValidUserProfile(request.resource.data);
+      allow delete: if isOwner(userId);
+
+      match /food_logs/{entryId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidFoodLog(request.resource.data);
+        allow update: if isOwner(userId) && isValidFoodLog(request.resource.data);
+        allow delete: if isOwner(userId);
+      }
+
+      match /nutrition_targets/{targetId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidNutritionTarget(request.resource.data);
+        allow update: if isOwner(userId) && isValidNutritionTarget(request.resource.data);
+        allow delete: if isOwner(userId);
+      }
+
+      match /daily_metrics/{date} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidDailyMetrics(request.resource.data, date);
+        allow update: if isOwner(userId) && isValidDailyMetrics(request.resource.data, date);
+        allow delete: if isOwner(userId);
+      }
+
+      match /workout_sessions/{sessionId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidWorkoutSession(request.resource.data);
+        allow update: if isOwner(userId) && isValidWorkoutSession(request.resource.data);
+        allow delete: if isOwner(userId);
+      }
+
+      match /coach_memory/{memoryId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidCoachMemory(request.resource.data);
+        allow update: if isOwner(userId) && isValidCoachMemory(request.resource.data);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // ===============================================================
+    // Default Deny Fallback
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
