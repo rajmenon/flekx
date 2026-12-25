@@ -113,13 +113,14 @@ class PushUpCounterEngineTest {
 
     @Test
     fun `default EMA smoothing counts brisk touch-and-go reps without missing depth`() {
-        val engine = PushUpCounterEngine() // real defaults: down=112, up=138, ema=0.78, minInterval=350ms
+        val engine = PushUpCounterEngine() // real defaults: down=104, up=140, ema=0.58, minInterval=550ms
         var t = 0L
         engine.processFrame(snapshotAtAngle(t, 168f))
 
         repeat(5) {
             t += 180L; engine.processFrame(snapshotAtAngle(t, 130f))
             t += 180L; engine.processFrame(snapshotAtAngle(t, 92f))
+            t += 180L; engine.processFrame(snapshotAtAngle(t, 90f))
             t += 180L; engine.processFrame(snapshotAtAngle(t, 128f))
             t += 180L; engine.processFrame(snapshotAtAngle(t, 162f))
         }
@@ -214,24 +215,24 @@ class PushUpCounterEngineTest {
         assertEquals(1, engine.currentState().currentSetReps)
 
         // Rep 2 (soft lockout peaks at 134° then drops into Rep 3!)
-        t += 300L; engine.processFrame(snapshotAtAngle(t, 90f))
+        t += 350L; engine.processFrame(snapshotAtAngle(t, 90f))
         t += 400L; engine.processFrame(snapshotAtAngle(t, 134f))
-        t += 200L; engine.processFrame(snapshotAtAngle(t, 120f)) // reversal >= 9° down from 134°
+        t += 200L; engine.processFrame(snapshotAtAngle(t, 120f)) // reversal >= 12° down from 134°
         assertEquals(2, engine.currentState().currentSetReps)
 
         // Rep 3 (full lockout 156°)
-        t += 250L; engine.processFrame(snapshotAtAngle(t, 88f))
+        t += 300L; engine.processFrame(snapshotAtAngle(t, 88f))
         t += 400L; engine.processFrame(snapshotAtAngle(t, 156f))
         assertEquals(3, engine.currentState().currentSetReps)
 
         // Rep 4 (soft lockout peaks at 133° then drops straight into Rep 5!)
-        t += 300L; engine.processFrame(snapshotAtAngle(t, 94f))
+        t += 350L; engine.processFrame(snapshotAtAngle(t, 94f))
         t += 400L; engine.processFrame(snapshotAtAngle(t, 133f))
         t += 200L; engine.processFrame(snapshotAtAngle(t, 118f)) // reversal completes Rep 4
         assertEquals(4, engine.currentState().currentSetReps)
 
         // Rep 5 (full lockout 158°)
-        t += 250L; engine.processFrame(snapshotAtAngle(t, 91f))
+        t += 300L; engine.processFrame(snapshotAtAngle(t, 91f))
         t += 400L; engine.processFrame(snapshotAtAngle(t, 158f))
         assertEquals(5, engine.currentState().currentSetReps)
     }
@@ -260,5 +261,29 @@ class PushUpCounterEngineTest {
         assertEquals(90f, preview!!, 0.5f)
         assertEquals(PushUpPhase.SEARCHING, engine.currentState().phase)
         assertEquals(0, engine.currentState().currentSetReps)
+    }
+
+    @Test
+    fun `single-frame landmark glitch does not trigger false rep`() {
+        val engine = PushUpCounterEngine() // default emaAlpha = 0.58f
+        engine.processFrame(snapshotAtAngle(0L, 165f))
+        // Single noisy frame drops to 85° (smoothed ~118.6° > 104°) then snaps right back
+        engine.processFrame(snapshotAtAngle(150L, 85f))
+        assertNull(engine.processFrame(snapshotAtAngle(300L, 165f)))
+        assertEquals(0, engine.currentState().currentSetReps)
+    }
+
+    @Test
+    fun `rapid bounce under minRepIntervalMs does not double-count`() {
+        val engine = PushUpCounterEngine(emaAlpha = 1.0f)
+        engine.processFrame(snapshotAtAngle(0L, 165f))
+        engine.processFrame(snapshotAtAngle(500L, 90f))
+        assertEquals(RepEvent.REP_COMPLETED, engine.processFrame(snapshotAtAngle(1_000L, 165f)))
+        assertEquals(1, engine.currentState().currentSetReps)
+
+        // Rapid synthetic bounce 350ms after Rep 1 (< 550ms minRepIntervalMs)
+        engine.processFrame(snapshotAtAngle(1_150L, 90f))
+        assertNull(engine.processFrame(snapshotAtAngle(1_350L, 165f)))
+        assertEquals(1, engine.currentState().currentSetReps)
     }
 }

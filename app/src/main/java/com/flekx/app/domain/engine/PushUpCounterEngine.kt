@@ -66,12 +66,12 @@ data class PushUpCounterState(
  * with EMA smoothing, shallow-rep coaching, and automatic set banking during rest pauses.
  */
 class PushUpCounterEngine(
-    private val downThresholdDeg: Float = 112f,
-    private val upThresholdDeg: Float = 138f,
-    private val minRepIntervalMs: Long = 350L,
+    private val downThresholdDeg: Float = 104f,
+    private val upThresholdDeg: Float = 140f,
+    private val minRepIntervalMs: Long = 550L,
     private val autoSetRestMs: Long = 12_000L,
-    private val minVisibility: Float = 0.42f,
-    private val emaAlpha: Float = 0.78f,
+    private val minVisibility: Float = 0.52f,
+    private val emaAlpha: Float = 0.58f,
 ) {
     private var state = PushUpCounterState()
     private var hasSmoothedAngle = false
@@ -80,6 +80,7 @@ class PushUpCounterEngine(
     private var minAngleInCurrentRep = 180f
     private var maxAngleSinceBottom = 0f
     private var observedTopDeg = 155f
+    private var repTopDeg = 160f
     private var minAnglesInCurrentSet = mutableListOf<Float>()
     private var lastPersonSeenMs = 0L
 
@@ -119,7 +120,7 @@ class PushUpCounterEngine(
         var nextLastRepMs = state.lastRepAtMs
         var nextShallow = false
 
-        val effectiveUpThreshold = min(upThresholdDeg, (observedTopDeg - 14f).coerceIn(126f, upThresholdDeg))
+        val effectiveUpThreshold = min(upThresholdDeg, (observedTopDeg - 12f).coerceIn(132f, upThresholdDeg))
 
         when (currentPhase) {
             PushUpPhase.SEARCHING, PushUpPhase.RESTING -> {
@@ -128,6 +129,7 @@ class PushUpCounterEngine(
                     nextCue = "Locked out · start lowering"
                     repBottomReached = false
                     minAngleInCurrentRep = smoothed
+                    repTopDeg = smoothed
                     maxAngleSinceBottom = 0f
                     if (smoothed >= upThresholdDeg) {
                         observedTopDeg = observedTopDeg * 0.85f + smoothed.coerceIn(132f, 175f) * 0.15f
@@ -144,15 +146,18 @@ class PushUpCounterEngine(
                 if (smoothed <= downThresholdDeg) {
                     nextPhase = PushUpPhase.BOTTOM
                     repBottomReached = true
+                    repTopDeg = state.smoothedElbowDeg
                     minAngleInCurrentRep = smoothed
                     maxAngleSinceBottom = smoothed
                     nextCue = "Good depth · press up!"
                 } else if (smoothed < effectiveUpThreshold - 8f) {
                     nextPhase = PushUpPhase.GOING_DOWN
+                    repTopDeg = state.smoothedElbowDeg
                     minAngleInCurrentRep = smoothed
                     maxAngleSinceBottom = 0f
                     nextCue = "Lower chest toward floor"
                 } else {
+                    repTopDeg = maxOf(repTopDeg, smoothed)
                     nextCue = "Ready · lower down"
                 }
             }
@@ -172,6 +177,7 @@ class PushUpCounterEngine(
                     }
                     nextPhase = PushUpPhase.READY_UP
                     minAngleInCurrentRep = smoothed
+                    repTopDeg = smoothed
                     maxAngleSinceBottom = 0f
                     repBottomReached = false
                 }
@@ -185,15 +191,17 @@ class PushUpCounterEngine(
                     maxAngleSinceBottom = smoothed
                 }
 
+                val hasFullStroke = (repTopDeg - minAngleInCurrentRep) >= 30f
                 val riseFromBottom = maxAngleSinceBottom - minAngleInCurrentRep
                 val softLockoutReversal = repBottomReached &&
-                    riseFromBottom >= 28f &&
-                    maxAngleSinceBottom >= downThresholdDeg + 16f &&
-                    smoothed <= maxAngleSinceBottom - 9f
+                    hasFullStroke &&
+                    riseFromBottom >= 32f &&
+                    maxAngleSinceBottom >= downThresholdDeg + 24f &&
+                    smoothed <= maxAngleSinceBottom - 12f
 
                 if (smoothed >= effectiveUpThreshold) {
                     val elapsedSinceLast = frame.timestampMs - state.lastRepAtMs
-                    if (repBottomReached && (state.lastRepAtMs == 0L || elapsedSinceLast >= minRepIntervalMs)) {
+                    if (repBottomReached && hasFullStroke && (state.lastRepAtMs == 0L || elapsedSinceLast >= minRepIntervalMs)) {
                         if (nextReps == 0) setStartMs = frame.timestampMs
                         nextReps++
                         nextLastRepMs = frame.timestampMs
@@ -204,6 +212,7 @@ class PushUpCounterEngine(
                     nextPhase = PushUpPhase.READY_UP
                     repBottomReached = false
                     minAngleInCurrentRep = smoothed
+                    repTopDeg = smoothed
                     maxAngleSinceBottom = 0f
                 } else if (softLockoutReversal) {
                     val elapsedSinceLast = frame.timestampMs - state.lastRepAtMs
@@ -215,6 +224,7 @@ class PushUpCounterEngine(
                         nextCue = "Rep $nextReps! Keep core tight"
                         event = RepEvent.REP_COMPLETED
                     }
+                    repTopDeg = maxAngleSinceBottom
                     if (smoothed <= downThresholdDeg) {
                         nextPhase = PushUpPhase.BOTTOM
                         repBottomReached = true
@@ -279,6 +289,7 @@ class PushUpCounterEngine(
         repBottomReached = false
         minAngleInCurrentRep = 180f
         maxAngleSinceBottom = 0f
+        repTopDeg = 160f
         state = state.copy(
             phase = PushUpPhase.SEARCHING,
             formCue = "Get into plank · arms extended",
@@ -294,6 +305,7 @@ class PushUpCounterEngine(
         minAngleInCurrentRep = 180f
         maxAngleSinceBottom = 0f
         observedTopDeg = 155f
+        repTopDeg = 160f
         minAnglesInCurrentSet.clear()
         lastPersonSeenMs = 0L
     }
@@ -315,6 +327,7 @@ class PushUpCounterEngine(
         minAnglesInCurrentSet.clear()
         repBottomReached = false
         maxAngleSinceBottom = 0f
+        repTopDeg = 160f
         setStartMs = 0L
         state = state.copy(
             phase = PushUpPhase.RESTING,

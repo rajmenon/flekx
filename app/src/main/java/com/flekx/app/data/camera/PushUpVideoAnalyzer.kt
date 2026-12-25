@@ -70,7 +70,7 @@ class PushUpVideoAnalyzer @Inject constructor(
             val dstW = (origW * scale).toInt().coerceAtLeast(160)
             val dstH = (origH * scale).toInt().coerceAtLeast(160)
 
-            val engine = PushUpCounterEngine(autoSetRestMs = 8_000L, emaAlpha = 0.78f)
+            val engine = PushUpCounterEngine(autoSetRestMs = 8_000L, emaAlpha = 0.68f)
             var capturedKeyFrame: Bitmap? = null
             val midPointMs = durationMs / 2L
 
