@@ -72,6 +72,8 @@ data class PushUpCounterUiState(
     val isSaving: Boolean = false,
     val countdownValue: Int? = null,
     val isCountingPaused: Boolean = false,
+    val isLiveArmed: Boolean = false,
+    val standbyElbowDeg: Float? = null,
     val lastRepFlashTimestampMs: Long = 0L,
     val goalTotalReps: Int = 100,
     val goalSetsCount: Int = 3,
@@ -105,7 +107,7 @@ class PushUpCounterViewModel @Inject constructor(
                 val current = _uiState.value
                 if (current.mode == PushUpMode.LIVE_CAMERA) {
                     val (evt, updated) = synchronized(engine) {
-                        val e = if (!current.isCountingPaused) {
+                        val e = if (current.isLiveArmed && !current.isCountingPaused) {
                             engine.tick(System.currentTimeMillis())
                         } else {
                             null
@@ -132,6 +134,16 @@ class PushUpCounterViewModel @Inject constructor(
         _uiState.update { it.copy(countdownValue = value, isCountingPaused = pauseCounting) }
     }
 
+    fun pauseLiveCounting() {
+        _uiState.update {
+            it.copy(
+                isLiveArmed = false,
+                isCountingPaused = false,
+                countdownValue = null,
+            )
+        }
+    }
+
     fun onCountdownGo() {
         val updated = synchronized(engine) {
             engine.prepareForNewAttempt()
@@ -141,6 +153,7 @@ class PushUpCounterViewModel @Inject constructor(
             it.copy(
                 countdownValue = 0,
                 isCountingPaused = false,
+                isLiveArmed = true,
                 counter = updated,
             )
         }
@@ -150,7 +163,13 @@ class PushUpCounterViewModel @Inject constructor(
         if (_uiState.value.mode != mode) {
             savedSessionId = null
         }
-        _uiState.update { it.copy(mode = mode, saveMessage = null) }
+        _uiState.update {
+            it.copy(
+                mode = mode,
+                saveMessage = null,
+                isLiveArmed = if (mode != PushUpMode.LIVE_CAMERA) false else it.isLiveArmed,
+            )
+        }
     }
 
     fun toggleCameraFacing() {
@@ -180,13 +199,14 @@ class PushUpCounterViewModel @Inject constructor(
     ): RepEvent? {
         if (_uiState.value.mode != PushUpMode.LIVE_CAMERA) return null
         val nowMs = System.currentTimeMillis()
-        val (event, updatedCounter) = synchronized(engine) {
-            val e = if (!_uiState.value.isCountingPaused) {
-                engine.processFrame(pose.toSnapshot(nowMs))
+        val snap = pose.toSnapshot(nowMs)
+        val shouldCount = _uiState.value.isLiveArmed && !_uiState.value.isCountingPaused
+        val (event, updatedCounter, standbyDeg) = synchronized(engine) {
+            if (shouldCount) {
+                Triple(engine.processFrame(snap), engine.currentState(), null)
             } else {
-                null
+                Triple(null, engine.currentState(), engine.previewElbowAngleDeg(snap))
             }
-            e to engine.currentState()
         }
 
         val safeW = rotatedWidth.coerceAtLeast(1).toFloat()
@@ -241,6 +261,7 @@ class PushUpCounterViewModel @Inject constructor(
         _uiState.update {
             it.copy(
                 counter = updatedCounter,
+                standbyElbowDeg = standbyDeg ?: it.standbyElbowDeg,
                 overlay = SkeletonOverlayState(pts, bones, isFrontCamera),
                 lastRepFlashTimestampMs = if (event == RepEvent.REP_COMPLETED) nowMs else it.lastRepFlashTimestampMs,
                 goalCelebrated = it.goalCelebrated || newlyCelebrated,
@@ -281,6 +302,9 @@ class PushUpCounterViewModel @Inject constructor(
         _uiState.update {
             it.copy(
                 counter = updated,
+                isLiveArmed = false,
+                isCountingPaused = false,
+                countdownValue = null,
                 saveMessage = null,
                 goalCelebrated = false,
                 capturedPreviewBitmap = null,

@@ -113,7 +113,7 @@ class PushUpCounterEngineTest {
 
     @Test
     fun `default EMA smoothing counts brisk touch-and-go reps without missing depth`() {
-        val engine = PushUpCounterEngine() // real defaults: down=108, up=142, ema=0.72, minInterval=350ms
+        val engine = PushUpCounterEngine() // real defaults: down=112, up=138, ema=0.78, minInterval=350ms
         var t = 0L
         engine.processFrame(snapshotAtAngle(t, 168f))
 
@@ -199,5 +199,66 @@ class PushUpCounterEngineTest {
         assertEquals(PushUpPhase.SEARCHING, engine.currentState().phase)
         assertEquals(1, engine.currentState().completedSets.size)
         assertEquals(1, engine.currentState().totalReps)
+    }
+
+    @Test
+    fun `counts consecutive brisk reps without skipping reps 2 and 4 on soft lockout`() {
+        val engine = PushUpCounterEngine(emaAlpha = 1.0f)
+        var t = 0L
+        // Establish top baseline around 162°
+        engine.processFrame(snapshotAtAngle(t, 162f))
+
+        // Rep 1 (full lockout 160°)
+        t += 300L; engine.processFrame(snapshotAtAngle(t, 92f))
+        t += 400L; engine.processFrame(snapshotAtAngle(t, 160f))
+        assertEquals(1, engine.currentState().currentSetReps)
+
+        // Rep 2 (soft lockout peaks at 134° then drops into Rep 3!)
+        t += 300L; engine.processFrame(snapshotAtAngle(t, 90f))
+        t += 400L; engine.processFrame(snapshotAtAngle(t, 134f))
+        t += 200L; engine.processFrame(snapshotAtAngle(t, 120f)) // reversal >= 9° down from 134°
+        assertEquals(2, engine.currentState().currentSetReps)
+
+        // Rep 3 (full lockout 156°)
+        t += 250L; engine.processFrame(snapshotAtAngle(t, 88f))
+        t += 400L; engine.processFrame(snapshotAtAngle(t, 156f))
+        assertEquals(3, engine.currentState().currentSetReps)
+
+        // Rep 4 (soft lockout peaks at 133° then drops straight into Rep 5!)
+        t += 300L; engine.processFrame(snapshotAtAngle(t, 94f))
+        t += 400L; engine.processFrame(snapshotAtAngle(t, 133f))
+        t += 200L; engine.processFrame(snapshotAtAngle(t, 118f)) // reversal completes Rep 4
+        assertEquals(4, engine.currentState().currentSetReps)
+
+        // Rep 5 (full lockout 158°)
+        t += 250L; engine.processFrame(snapshotAtAngle(t, 91f))
+        t += 400L; engine.processFrame(snapshotAtAngle(t, 158f))
+        assertEquals(5, engine.currentState().currentSetReps)
+    }
+
+    @Test
+    fun `bottom jitter does not cause false double-counts under reversal detection`() {
+        val engine = PushUpCounterEngine(emaAlpha = 1.0f)
+        engine.processFrame(snapshotAtAngle(0L, 160f))
+        engine.processFrame(snapshotAtAngle(300L, 90f))
+        // Small noise/jitter near bottom must NOT trigger soft-lockout reversal
+        engine.processFrame(snapshotAtAngle(500L, 98f))
+        engine.processFrame(snapshotAtAngle(700L, 91f))
+        engine.processFrame(snapshotAtAngle(900L, 102f))
+        engine.processFrame(snapshotAtAngle(1_100L, 92f))
+        assertEquals(0, engine.currentState().currentSetReps)
+
+        // Pressing up to lockout counts strictly 1 rep
+        assertEquals(RepEvent.REP_COMPLETED, engine.processFrame(snapshotAtAngle(1_500L, 152f)))
+        assertEquals(1, engine.currentState().currentSetReps)
+    }
+
+    @Test
+    fun `previewElbowAngleDeg reads live angle without mutating rep count or phase`() {
+        val engine = PushUpCounterEngine(emaAlpha = 1.0f)
+        val preview = engine.previewElbowAngleDeg(snapshotAtAngle(0L, 90f))
+        assertEquals(90f, preview!!, 0.5f)
+        assertEquals(PushUpPhase.SEARCHING, engine.currentState().phase)
+        assertEquals(0, engine.currentState().currentSetReps)
     }
 }

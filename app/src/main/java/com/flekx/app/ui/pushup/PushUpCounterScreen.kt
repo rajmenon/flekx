@@ -57,6 +57,8 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.FiberManualRecord
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Stop
@@ -290,6 +292,7 @@ fun PushUpCounterScreen(
                     },
                     onCountdownStateChanged = viewModel::setCountdownState,
                     onCountdownGo = viewModel::onCountdownGo,
+                    onPauseLive = viewModel::pauseLiveCounting,
                     onRecordingChanged = viewModel::onRecordingStateChanged,
                     onSnapshotCaptured = viewModel::onSnapshotCaptured,
                     onBankSet = viewModel::bankCurrentSet,
@@ -371,6 +374,7 @@ private fun LiveCameraPushUpContent(
     onPoseDetected: (com.google.mlkit.vision.pose.Pose, Int, Int, Boolean) -> Unit,
     onCountdownStateChanged: (Int?, Boolean) -> Unit,
     onCountdownGo: () -> Unit,
+    onPauseLive: () -> Unit,
     onRecordingChanged: (Boolean, android.net.Uri?) -> Unit,
     onSnapshotCaptured: (Bitmap) -> Unit,
     onBankSet: () -> Unit,
@@ -395,11 +399,12 @@ private fun LiveCameraPushUpContent(
     LaunchedEffect(state.lastRepFlashTimestampMs) {
         if (state.lastRepFlashTimestampMs > 0L) {
             showRepFlash = true
+            delay(120L)
             // Auto-capture a clean proof frame on first rep (and update on goal hit)
             if (state.capturedPreviewBitmap == null || state.counter.totalReps == state.goalTotalReps) {
                 runCatching { previewView.bitmap?.let(onSnapshotCaptured) }
             }
-            delay(260L)
+            delay(140L)
             showRepFlash = false
         }
     }
@@ -533,6 +538,30 @@ private fun LiveCameraPushUpContent(
         }
     }
 
+    val startCountdownAndArm: (Boolean) -> Unit = { alsoStartRecording ->
+        val pendingCountdown = countdownJob
+        if (pendingCountdown != null && pendingCountdown.isActive) {
+            pendingCountdown.cancel()
+            countdownJob = null
+            onCountdownStateChanged(null, false)
+        } else {
+            countdownJob = scope.launch {
+                val steps = listOf(3 to "Three", 2 to "Two", 1 to "One")
+                for ((num, word) in steps) {
+                    onCountdownStateChanged(num, true)
+                    if (latestSoundEnabled) voiceFeedback.speakCountdown(word, isGo = false)
+                    delay(1_000L)
+                }
+                onCountdownGo()
+                if (latestSoundEnabled) voiceFeedback.speakCountdown("Go!", isGo = true)
+                if (alsoStartRecording) startActualRecording()
+                delay(550L)
+                onCountdownStateChanged(null, false)
+                countdownJob = null
+            }
+        }
+    }
+
     val toggleRecording: () -> Unit = {
         val currentRec = activeRecording
         val pendingCountdown = countdownJob
@@ -546,21 +575,11 @@ private fun LiveCameraPushUpContent(
                 countdownJob = null
                 onCountdownStateChanged(null, false)
             }
+            state.isLiveArmed -> {
+                startActualRecording()
+            }
             else -> {
-                countdownJob = scope.launch {
-                    val steps = listOf(3 to "Three", 2 to "Two", 1 to "One")
-                    for ((num, word) in steps) {
-                        onCountdownStateChanged(num, true)
-                        if (latestSoundEnabled) voiceFeedback.speakCountdown(word, isGo = false)
-                        delay(1_000L)
-                    }
-                    onCountdownGo()
-                    if (latestSoundEnabled) voiceFeedback.speakCountdown("Go!", isGo = true)
-                    startActualRecording()
-                    delay(550L)
-                    onCountdownStateChanged(null, false)
-                    countdownJob = null
-                }
+                startCountdownAndArm(true)
             }
         }
     }
@@ -659,12 +678,17 @@ private fun LiveCameraPushUpContent(
                             }
                         }
                     }
+                    val displayDeg = if (state.isLiveArmed) {
+                        counter.smoothedElbowDeg
+                    } else {
+                        state.standbyElbowDeg ?: counter.smoothedElbowDeg
+                    }
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = OledBlack.copy(alpha = 0.68f),
                     ) {
                         Text(
-                            text = "${counter.smoothedElbowDeg.roundToInt()}° elbow",
+                            text = "${displayDeg.roundToInt()}° elbow",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = angleColor,
@@ -749,14 +773,14 @@ private fun LiveCameraPushUpContent(
                     color = OledBlack.copy(alpha = 0.72f),
                 ) {
                     Text(
-                        text = if (counter.phase == PushUpPhase.RESTING) {
-                            "Rest ${counter.restSecondsElapsed}s · ${counter.formCue}"
-                        } else {
-                            counter.formCue
+                        text = when {
+                            !state.isLiveArmed && state.countdownValue == null -> "Position phone, then tap Ready"
+                            counter.phase == PushUpPhase.RESTING -> "Rest ${counter.restSecondsElapsed}s · ${counter.formCue}"
+                            else -> counter.formCue
                         },
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = angleColor,
+                        color = if (!state.isLiveArmed && state.countdownValue == null) NeonLime else angleColor,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     )
                 }
@@ -838,6 +862,37 @@ private fun LiveCameraPushUpContent(
                             modifier = Modifier.clickable { onAnalyzeSavedVideo(state.lastSavedVideoUri) }.padding(start = 4.dp),
                         )
                     }
+                }
+            }
+
+            // Explicit Ready / Pause control for Live Mode
+            if (!state.isLiveArmed && state.countdownValue == null) {
+                Button(
+                    onClick = { startCountdownAndArm(false) },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NeonLime,
+                        contentColor = OnLime,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Ready · Start Counting", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)
+                }
+            } else if (state.isLiveArmed) {
+                FilledTonalButton(
+                    onClick = onPauseLive,
+                    modifier = Modifier.fillMaxWidth().height(40.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = Surface3,
+                        contentColor = WarnAmber,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Pause Counting", fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 }
             }
 
