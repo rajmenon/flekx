@@ -96,6 +96,7 @@ class PushUpCounterViewModel @Inject constructor(
     val audioCues: SharedFlow<PushUpAudioCue> = _audioCues.asSharedFlow()
 
     private var sessionStartedAtMs: Long = System.currentTimeMillis()
+    private var savedSessionId: Long? = null
 
     init {
         viewModelScope.launch {
@@ -103,12 +104,14 @@ class PushUpCounterViewModel @Inject constructor(
                 delay(1_000L)
                 val current = _uiState.value
                 if (current.mode == PushUpMode.LIVE_CAMERA) {
-                    val evt = if (!current.isCountingPaused) {
-                        engine.tick(System.currentTimeMillis())
-                    } else {
-                        null
+                    val (evt, updated) = synchronized(engine) {
+                        val e = if (!current.isCountingPaused) {
+                            engine.tick(System.currentTimeMillis())
+                        } else {
+                            null
+                        }
+                        e to engine.currentState()
                     }
-                    val updated = engine.currentState()
                     if (evt == RepEvent.SET_BANKED) {
                         updated.completedSets.lastOrNull()?.let { s ->
                             _audioCues.tryEmit(PushUpAudioCue.SetBanked(s.setNumber, s.reps))
@@ -129,7 +132,24 @@ class PushUpCounterViewModel @Inject constructor(
         _uiState.update { it.copy(countdownValue = value, isCountingPaused = pauseCounting) }
     }
 
+    fun onCountdownGo() {
+        val updated = synchronized(engine) {
+            engine.prepareForNewAttempt()
+            engine.currentState()
+        }
+        _uiState.update {
+            it.copy(
+                countdownValue = 0,
+                isCountingPaused = false,
+                counter = updated,
+            )
+        }
+    }
+
     fun setMode(mode: PushUpMode) {
+        if (_uiState.value.mode != mode) {
+            savedSessionId = null
+        }
         _uiState.update { it.copy(mode = mode, saveMessage = null) }
     }
 
@@ -160,12 +180,14 @@ class PushUpCounterViewModel @Inject constructor(
     ): RepEvent? {
         if (_uiState.value.mode != PushUpMode.LIVE_CAMERA) return null
         val nowMs = System.currentTimeMillis()
-        val event = if (!_uiState.value.isCountingPaused) {
-            engine.processFrame(pose.toSnapshot(nowMs))
-        } else {
-            null
+        val (event, updatedCounter) = synchronized(engine) {
+            val e = if (!_uiState.value.isCountingPaused) {
+                engine.processFrame(pose.toSnapshot(nowMs))
+            } else {
+                null
+            }
+            e to engine.currentState()
         }
-        val updatedCounter = engine.currentState()
 
         val safeW = rotatedWidth.coerceAtLeast(1).toFloat()
         val safeH = rotatedHeight.coerceAtLeast(1).toFloat()
@@ -237,8 +259,10 @@ class PushUpCounterViewModel @Inject constructor(
     }
 
     fun bankCurrentSet() {
-        val evt = engine.bankCurrentSet(System.currentTimeMillis())
-        val updated = engine.currentState()
+        val (evt, updated) = synchronized(engine) {
+            val e = engine.bankCurrentSet(System.currentTimeMillis())
+            e to engine.currentState()
+        }
         if (evt == RepEvent.SET_BANKED) {
             updated.completedSets.lastOrNull()?.let { s ->
                 _audioCues.tryEmit(PushUpAudioCue.SetBanked(s.setNumber, s.reps))
@@ -248,11 +272,15 @@ class PushUpCounterViewModel @Inject constructor(
     }
 
     fun resetCounter() {
-        engine.reset()
+        val updated = synchronized(engine) {
+            engine.reset()
+            engine.currentState()
+        }
         sessionStartedAtMs = System.currentTimeMillis()
+        savedSessionId = null
         _uiState.update {
             it.copy(
-                counter = engine.currentState(),
+                counter = updated,
                 saveMessage = null,
                 goalCelebrated = false,
                 capturedPreviewBitmap = null,
@@ -319,9 +347,12 @@ class PushUpCounterViewModel @Inject constructor(
         val setsToSave: List<CompletedPushUpSet> = if (current.mode == PushUpMode.FROM_VIDEO) {
             current.analyzedVideoSets
         } else {
-            engine.bankCurrentSet(System.currentTimeMillis())
-            _uiState.update { it.copy(counter = engine.currentState()) }
-            engine.currentState().completedSets
+            val updated = synchronized(engine) {
+                engine.bankCurrentSet(System.currentTimeMillis())
+                engine.currentState()
+            }
+            _uiState.update { it.copy(counter = updated) }
+            updated.completedSets
         }
 
         val totalReps = setsToSave.sumOf { it.reps }
@@ -335,6 +366,11 @@ class PushUpCounterViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(isSaving = true, saveMessage = null) }
             runCatching {
+                val now = System.currentTimeMillis()
+                if (savedSessionId == null && sessionStartedAtMs < now - 4 * 3_600_000L) {
+                    sessionStartedAtMs = now
+                }
+
                 val savedUri: Uri? = if (photoBitmap != null) {
                     snapshotSaver.savePushUpSnapshot(
                         sourceBitmap = photoBitmap,
@@ -362,21 +398,34 @@ class PushUpCounterViewModel @Inject constructor(
                     ),
                 ).first()
 
-                val now = System.currentTimeMillis()
                 val setBreakdown = setsToSave.joinToString(" · ") { "S${it.setNumber}:${it.reps}" }
                 val noteText = buildString {
                     append("AI Counter · $setBreakdown · $totalReps/${current.goalTotalReps} reps")
                     if (savedUri != null) append(" · Photo: $savedUri")
                 }
 
-                val sessionId = workoutDao.insertSession(
-                    WorkoutSessionEntity(
-                        title = "Push-Ups · $totalReps/${current.goalTotalReps} (${setsToSave.size} Sets)",
-                        startedAt = sessionStartedAtMs.coerceAtMost(now),
-                        endedAt = now,
-                        notes = noteText,
-                    ),
-                )
+                val existingSessionId = savedSessionId
+                val sessionId = if (existingSessionId != null) {
+                    workoutDao.deleteSetsForSession(existingSessionId)
+                    workoutDao.insertSession(
+                        WorkoutSessionEntity(
+                            id = existingSessionId,
+                            title = "Push-Ups · $totalReps/${current.goalTotalReps} (${setsToSave.size} Sets)",
+                            startedAt = sessionStartedAtMs.coerceAtMost(now),
+                            endedAt = now,
+                            notes = noteText,
+                        ),
+                    )
+                } else {
+                    workoutDao.insertSession(
+                        WorkoutSessionEntity(
+                            title = "Push-Ups · $totalReps/${current.goalTotalReps} (${setsToSave.size} Sets)",
+                            startedAt = sessionStartedAtMs.coerceAtMost(now),
+                            endedAt = now,
+                            notes = noteText,
+                        ),
+                    )
+                }
 
                 val loggedSets = setsToSave.mapIndexed { idx, s ->
                     LoggedSetEntity(
@@ -390,6 +439,7 @@ class PushUpCounterViewModel @Inject constructor(
                     )
                 }
                 workoutDao.insertLoggedSets(loggedSets)
+                savedSessionId = sessionId
                 cloudSync.triggerBackgroundPush()
                 savedUri
             }.onSuccess { savedUri ->

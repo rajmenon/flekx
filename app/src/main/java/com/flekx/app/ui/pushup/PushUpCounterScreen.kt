@@ -289,6 +289,7 @@ fun PushUpCounterScreen(
                         viewModel.onPoseDetected(pose, w, h, front)
                     },
                     onCountdownStateChanged = viewModel::setCountdownState,
+                    onCountdownGo = viewModel::onCountdownGo,
                     onRecordingChanged = viewModel::onRecordingStateChanged,
                     onSnapshotCaptured = viewModel::onSnapshotCaptured,
                     onBankSet = viewModel::bankCurrentSet,
@@ -369,6 +370,7 @@ private fun LiveCameraPushUpContent(
     voiceFeedback: PushUpVoiceFeedback,
     onPoseDetected: (com.google.mlkit.vision.pose.Pose, Int, Int, Boolean) -> Unit,
     onCountdownStateChanged: (Int?, Boolean) -> Unit,
+    onCountdownGo: () -> Unit,
     onRecordingChanged: (Boolean, android.net.Uri?) -> Unit,
     onSnapshotCaptured: (Bitmap) -> Unit,
     onBankSet: () -> Unit,
@@ -380,8 +382,10 @@ private fun LiveCameraPushUpContent(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val latestSoundEnabled by rememberUpdatedState(state.soundEnabled)
+    val latestOnPoseDetected by rememberUpdatedState(onPoseDetected)
     var countdownJob by remember { mutableStateOf<Job?>(null) }
     var showRepFlash by remember { mutableStateOf(false) }
+    var cameraStatusError by remember { mutableStateOf<String?>(null) }
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -456,7 +460,7 @@ private fun LiveCameraPushUpContent(
 
                         poseDetector.process(inputImage)
                             .addOnSuccessListener { pose ->
-                                onPoseDetected(pose, rotatedW, rotatedH, state.isFrontCamera)
+                                latestOnPoseDetected(pose, rotatedW, rotatedH, state.isFrontCamera)
                             }
                             .addOnCompleteListener {
                                 imageProxy.close()
@@ -467,7 +471,6 @@ private fun LiveCameraPushUpContent(
                         .setQualitySelector(QualitySelector.from(Quality.HD))
                         .build()
                     val vc = VideoCapture.withOutput(recorder)
-                    videoCapture = vc
 
                     val selector = if (state.isFrontCamera) {
                         CameraSelector.DEFAULT_FRONT_CAMERA
@@ -475,7 +478,26 @@ private fun LiveCameraPushUpContent(
                         CameraSelector.DEFAULT_BACK_CAMERA
                     }
 
-                    provider.bindToLifecycle(lifecycleOwner, selector, preview, imageAnalysis, vc)
+                    val threeStreamResult = runCatching {
+                        provider.bindToLifecycle(lifecycleOwner, selector, preview, imageAnalysis, vc)
+                    }
+                    if (threeStreamResult.isSuccess) {
+                        videoCapture = vc
+                        cameraStatusError = null
+                    } else {
+                        videoCapture = null
+                        val twoStreamResult = runCatching {
+                            provider.unbindAll()
+                            provider.bindToLifecycle(lifecycleOwner, selector, preview, imageAnalysis)
+                        }
+                        cameraStatusError = if (twoStreamResult.isSuccess) {
+                            "Live counting active (video recording unavailable on this lens)"
+                        } else {
+                            "Camera failed to start: ${twoStreamResult.exceptionOrNull()?.message ?: "unknown error"}"
+                        }
+                    }
+                }.onFailure { err ->
+                    cameraStatusError = "Camera failed to start: ${err.message ?: "unknown error"}"
                 }
             },
             ContextCompat.getMainExecutor(context),
@@ -532,7 +554,7 @@ private fun LiveCameraPushUpContent(
                         if (latestSoundEnabled) voiceFeedback.speakCountdown(word, isGo = false)
                         delay(1_000L)
                     }
-                    onCountdownStateChanged(0, false)
+                    onCountdownGo()
                     if (latestSoundEnabled) voiceFeedback.speakCountdown("Go!", isGo = true)
                     startActualRecording()
                     delay(550L)
@@ -610,29 +632,33 @@ private fun LiveCameraPushUpContent(
                     )
                 }
 
-                if (state.isRecordingVideo) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MacroCoral.copy(alpha = 0.9f),
-                    ) {
-                        val m = state.recordingElapsedSec / 60
-                        val s = state.recordingElapsedSec % 60
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (state.isRecordingVideo) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MacroCoral.copy(alpha = 0.9f),
                         ) {
-                            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(TextPrimary))
-                            Text(
-                                text = "REC %d:%02d".format(m, s),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TextPrimary,
-                                style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Bold).tabular(),
-                            )
+                            val m = state.recordingElapsedSec / 60
+                            val s = state.recordingElapsedSec % 60
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(TextPrimary))
+                                Text(
+                                    text = "REC %d:%02d".format(m, s),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextPrimary,
+                                    style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Bold).tabular(),
+                                )
+                            }
                         }
                     }
-                } else {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = OledBlack.copy(alpha = 0.68f),
@@ -708,6 +734,16 @@ private fun LiveCameraPushUpContent(
                     style = TextStyle(fontSize = 72.sp, fontWeight = FontWeight.ExtraBold).tabular(),
                     modifier = Modifier.scale(repScale),
                 )
+                if (counter.completedSets.isNotEmpty()) {
+                    Text(
+                        text = "Total: ${counter.totalReps} reps",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = NeonLime,
+                        style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Bold).tabular(),
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    )
+                }
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = OledBlack.copy(alpha = 0.72f),
@@ -723,6 +759,21 @@ private fun LiveCameraPushUpContent(
                         color = angleColor,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     )
+                }
+                cameraStatusError?.let { errText ->
+                    Spacer(Modifier.height(4.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = OledBlack.copy(alpha = 0.78f),
+                    ) {
+                        Text(
+                            text = errText,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = WarnAmber,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
                 }
             }
         }

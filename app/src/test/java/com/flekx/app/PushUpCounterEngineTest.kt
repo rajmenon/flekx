@@ -16,9 +16,10 @@ class PushUpCounterEngineTest {
 
     private fun snapshotAtAngle(tMs: Long, deg: Float): PoseFrameSnapshot {
         val rad = Math.toRadians(deg.toDouble())
-        val shoulder = Landmark2D(0f, 1f, 0.99f)
+        // Gravity-consistent image coords (+y downward): shoulder above elbow
+        val shoulder = Landmark2D(0f, -1f, 0.99f)
         val elbow = Landmark2D(0f, 0f, 0.99f)
-        val wrist = Landmark2D(sin(rad).toFloat(), cos(rad).toFloat(), 0.99f)
+        val wrist = Landmark2D(sin(rad).toFloat(), -cos(rad).toFloat(), 0.99f)
         return PoseFrameSnapshot(
             timestampMs = tMs,
             leftShoulder = shoulder,
@@ -108,5 +109,95 @@ class PushUpCounterEngineTest {
         }
         assertEquals(2, engine.currentState().currentSetReps)
         assertEquals(5, engine.currentState().totalReps)
+    }
+
+    @Test
+    fun `default EMA smoothing counts brisk touch-and-go reps without missing depth`() {
+        val engine = PushUpCounterEngine() // real defaults: down=108, up=142, ema=0.72, minInterval=350ms
+        var t = 0L
+        engine.processFrame(snapshotAtAngle(t, 168f))
+
+        repeat(5) {
+            t += 180L; engine.processFrame(snapshotAtAngle(t, 130f))
+            t += 180L; engine.processFrame(snapshotAtAngle(t, 92f))
+            t += 180L; engine.processFrame(snapshotAtAngle(t, 128f))
+            t += 180L; engine.processFrame(snapshotAtAngle(t, 162f))
+        }
+
+        assertEquals(5, engine.currentState().currentSetReps)
+    }
+
+    @Test
+    fun `occluded far arm does not cancel valid rep on clear near arm`() {
+        val engine = PushUpCounterEngine(emaAlpha = 1.0f)
+
+        fun dualArmSnapshot(tMs: Long, nearDeg: Float, nearVis: Float, farDeg: Float, farVis: Float): PoseFrameSnapshot {
+            val nr = Math.toRadians(nearDeg.toDouble())
+            val fr = Math.toRadians(farDeg.toDouble())
+            return PoseFrameSnapshot(
+                timestampMs = tMs,
+                leftShoulder = Landmark2D(0f, -1f, nearVis),
+                leftElbow = Landmark2D(0f, 0f, nearVis),
+                leftWrist = Landmark2D(sin(nr).toFloat(), -cos(nr).toFloat(), nearVis),
+                rightShoulder = Landmark2D(1f, -1f, farVis),
+                rightElbow = Landmark2D(1f, 0f, farVis),
+                rightWrist = Landmark2D(1f + sin(fr).toFloat(), -cos(fr).toFloat(), farVis),
+            )
+        }
+
+        assertNull(engine.processFrame(dualArmSnapshot(0L, 165f, 0.95f, 160f, 0.55f)))
+        assertNull(engine.processFrame(dualArmSnapshot(400L, 88f, 0.95f, 145f, 0.55f)))
+        assertEquals(RepEvent.REP_COMPLETED, engine.processFrame(dualArmSnapshot(900L, 162f, 0.95f, 150f, 0.55f)))
+        assertEquals(1, engine.currentState().currentSetReps)
+    }
+
+    @Test
+    fun `front-facing wrist-free vertical shoulder drop counts reps without upright false positives`() {
+        val engine = PushUpCounterEngine(emaAlpha = 1.0f)
+
+        fun wristFree(tMs: Long, shoulderY: Float, elbowY: Float, elbowX: Float = 0.25f): PoseFrameSnapshot {
+            return PoseFrameSnapshot(
+                timestampMs = tMs,
+                leftShoulder = Landmark2D(0f, shoulderY, 0.92f),
+                leftElbow = Landmark2D(elbowX, elbowY, 0.92f),
+                leftWrist = null,
+                rightWrist = null,
+            )
+        }
+
+        // Standing upright: shoulder far above elbow (ratio ~ 1.0 -> virtual ~170°)
+        assertNull(engine.processFrame(wristFree(0L, shoulderY = 0.0f, elbowY = 1.0f, elbowX = 0.0f)))
+        assertEquals(PushUpPhase.READY_UP, engine.currentState().phase)
+        assertEquals(0, engine.currentState().currentSetReps)
+
+        // Slight sway upright stays READY_UP (no false trigger)
+        assertNull(engine.processFrame(wristFree(300L, shoulderY = 0.1f, elbowY = 1.0f, elbowX = 0.1f)))
+        assertEquals(PushUpPhase.READY_UP, engine.currentState().phase)
+
+        // Drop down so shoulder reaches elbow height (ratio = 0.0 -> virtual ~98°)
+        assertNull(engine.processFrame(wristFree(600L, shoulderY = 1.0f, elbowY = 1.0f, elbowX = 0.35f)))
+        assertEquals(PushUpPhase.BOTTOM, engine.currentState().phase)
+
+        // Press back up
+        assertEquals(RepEvent.REP_COMPLETED, engine.processFrame(wristFree(1_100L, shoulderY = 0.0f, elbowY = 1.0f, elbowX = 0.1f)))
+        assertEquals(1, engine.currentState().currentSetReps)
+    }
+
+    @Test
+    fun `prepareForNewAttempt resets stale angle while preserving banked sets`() {
+        val engine = PushUpCounterEngine(emaAlpha = 1.0f)
+        engine.processFrame(snapshotAtAngle(0L, 165f))
+        engine.processFrame(snapshotAtAngle(400L, 90f))
+        engine.processFrame(snapshotAtAngle(900L, 165f))
+        assertEquals(1, engine.currentState().currentSetReps)
+        engine.bankCurrentSet(1_000L)
+        assertEquals(1, engine.currentState().completedSets.size)
+
+        // Simulate stale pre-countdown dip
+        engine.processFrame(snapshotAtAngle(1_500L, 88f))
+        engine.prepareForNewAttempt()
+        assertEquals(PushUpPhase.SEARCHING, engine.currentState().phase)
+        assertEquals(1, engine.currentState().completedSets.size)
+        assertEquals(1, engine.currentState().totalReps)
     }
 }

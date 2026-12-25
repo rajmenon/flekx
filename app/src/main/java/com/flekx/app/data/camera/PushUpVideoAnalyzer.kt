@@ -42,7 +42,7 @@ class PushUpVideoAnalyzer @Inject constructor(
 ) {
     suspend fun analyzeVideo(
         uri: Uri,
-        sampleStepMs: Long = 200L, // 5 FPS
+        sampleStepMs: Long = 125L, // 8 FPS
         onProgress: (VideoAnalysisProgress) -> Unit = {},
     ): Result<VideoAnalysisResult> = withContext(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()
@@ -70,7 +70,7 @@ class PushUpVideoAnalyzer @Inject constructor(
             val dstW = (origW * scale).toInt().coerceAtLeast(160)
             val dstH = (origH * scale).toInt().coerceAtLeast(160)
 
-            val engine = PushUpCounterEngine(autoSetRestMs = 6_000L)
+            val engine = PushUpCounterEngine(autoSetRestMs = 8_000L, emaAlpha = 0.78f)
             var capturedKeyFrame: Bitmap? = null
             val midPointMs = durationMs / 2L
 

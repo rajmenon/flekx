@@ -1,6 +1,9 @@
 package com.flekx.app.domain.engine
 
+import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.hypot
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -63,12 +66,12 @@ data class PushUpCounterState(
  * with EMA smoothing, shallow-rep coaching, and automatic set banking during rest pauses.
  */
 class PushUpCounterEngine(
-    private val downThresholdDeg: Float = 98f,
-    private val upThresholdDeg: Float = 148f,
-    private val minRepIntervalMs: Long = 450L,
-    private val autoSetRestMs: Long = 7_000L,
-    private val minVisibility: Float = 0.50f,
-    private val emaAlpha: Float = 0.45f,
+    private val downThresholdDeg: Float = 108f,
+    private val upThresholdDeg: Float = 142f,
+    private val minRepIntervalMs: Long = 350L,
+    private val autoSetRestMs: Long = 12_000L,
+    private val minVisibility: Float = 0.42f,
+    private val emaAlpha: Float = 0.72f,
 ) {
     private var state = PushUpCounterState()
     private var hasSmoothedAngle = false
@@ -101,6 +104,8 @@ class PushUpCounterEngine(
             (frame.timestampMs - state.lastRepAtMs) >= autoSetRestMs
         ) {
             event = bankCurrentSetInternal(state.lastRepAtMs)
+            state = state.copy(smoothedElbowDeg = smoothed)
+            return event
         }
 
         val currentPhase = state.phase
@@ -128,7 +133,7 @@ class PushUpCounterEngine(
                     repBottomReached = true
                     minAngleInCurrentRep = smoothed
                     nextCue = "Good depth · press up!"
-                } else if (smoothed < 135f) {
+                } else if (smoothed < upThresholdDeg - 8f) {
                     nextPhase = PushUpPhase.GOING_DOWN
                     minAngleInCurrentRep = smoothed
                     nextCue = "Lower chest toward floor"
@@ -145,7 +150,7 @@ class PushUpCounterEngine(
                     nextCue = "Good depth · press up!"
                 } else if (smoothed >= upThresholdDeg) {
                     // Returned to top without reaching bottom depth threshold
-                    if (minAngleInCurrentRep <= 128f) {
+                    if (minAngleInCurrentRep <= downThresholdDeg + 24f) {
                         nextCue = "Go a bit lower (chest closer to floor)"
                         nextShallow = true
                     }
@@ -218,6 +223,17 @@ class PushUpCounterEngine(
         return bankCurrentSetInternal(nowMs)
     }
 
+    fun prepareForNewAttempt() {
+        hasSmoothedAngle = false
+        repBottomReached = false
+        minAngleInCurrentRep = 180f
+        state = state.copy(
+            phase = PushUpPhase.SEARCHING,
+            formCue = "Get into plank · arms extended",
+            isShallowAttempt = false,
+        )
+    }
+
     fun reset() {
         state = PushUpCounterState()
         hasSmoothedAngle = false
@@ -258,32 +274,90 @@ class PushUpCounterEngine(
     }
 
     private fun extractArmAngleDeg(frame: PoseFrameSnapshot): Float? {
-        val left = if (
+        val leftAngle: Float?
+        val leftVis: Float
+        if (
             frame.leftShoulder != null && frame.leftElbow != null && frame.leftWrist != null &&
             frame.leftShoulder.visibility >= minVisibility &&
             frame.leftElbow.visibility >= minVisibility &&
             frame.leftWrist.visibility >= minVisibility
         ) {
-            elbowAngleDeg(frame.leftShoulder, frame.leftElbow, frame.leftWrist)
+            leftAngle = elbowAngleDeg(frame.leftShoulder, frame.leftElbow, frame.leftWrist)
+            leftVis = minOf(frame.leftShoulder.visibility, frame.leftElbow.visibility, frame.leftWrist.visibility)
         } else {
-            null
+            leftAngle = null
+            leftVis = 0f
         }
 
-        val right = if (
+        val rightAngle: Float?
+        val rightVis: Float
+        if (
             frame.rightShoulder != null && frame.rightElbow != null && frame.rightWrist != null &&
             frame.rightShoulder.visibility >= minVisibility &&
             frame.rightElbow.visibility >= minVisibility &&
             frame.rightWrist.visibility >= minVisibility
         ) {
-            elbowAngleDeg(frame.rightShoulder, frame.rightElbow, frame.rightWrist)
+            rightAngle = elbowAngleDeg(frame.rightShoulder, frame.rightElbow, frame.rightWrist)
+            rightVis = minOf(frame.rightShoulder.visibility, frame.rightElbow.visibility, frame.rightWrist.visibility)
         } else {
-            null
+            rightAngle = null
+            rightVis = 0f
         }
 
+        val armAngle = when {
+            leftAngle != null && rightAngle != null -> when {
+                abs(leftVis - rightVis) >= 0.12f -> if (leftVis > rightVis) leftAngle else rightAngle
+                else -> (leftAngle + rightAngle) / 2f
+            }
+            leftAngle != null -> leftAngle
+            rightAngle != null -> rightAngle
+            else -> null
+        }
+
+        val verticalAngle = extractShoulderDropVirtualAngleDeg(frame)
+
         return when {
-            left != null && right != null -> (left + right) / 2f
-            left != null -> left
-            right != null -> right
+            armAngle != null -> {
+                if (armAngle >= 135f || verticalAngle == null) {
+                    armAngle
+                } else {
+                    min(armAngle, verticalAngle)
+                }
+            }
+            else -> verticalAngle
+        }
+    }
+
+    /**
+     * Fallback virtual elbow angle derived from shoulder-to-elbow vertical drop normalized by
+     * upper-arm length. Handles front-facing floor cameras where wrists leave the frame or
+     * 2D foreshortening hides the true elbow bend angle.
+     * In image coordinates (+y downward):
+     *   - Top plank: shoulder well above elbow -> ratio ~ +0.7..+1.0 -> ~160-170°
+     *   - Bottom push-up: shoulder drops to/below elbow -> ratio ~ -0.15..+0.2 -> ~85-115°
+     */
+    private fun extractShoulderDropVirtualAngleDeg(frame: PoseFrameSnapshot): Float? {
+        fun sideAngle(shoulder: Landmark2D?, elbow: Landmark2D?): Pair<Float, Float>? {
+            if (shoulder == null || elbow == null) return null
+            if (shoulder.visibility < minVisibility || elbow.visibility < minVisibility) return null
+            val upperArmLen = hypot(elbow.x - shoulder.x, elbow.y - shoulder.y)
+            if (upperArmLen < 1e-3f) return null
+            val ratio = (elbow.y - shoulder.y) / upperArmLen
+            val clamped = ratio.coerceIn(-0.15f, 0.85f)
+            val virtualDeg = 85f + ((clamped + 0.15f) / 1.0f) * 85f
+            val vis = min(shoulder.visibility, elbow.visibility)
+            return virtualDeg to vis
+        }
+
+        val left = sideAngle(frame.leftShoulder, frame.leftElbow)
+        val right = sideAngle(frame.rightShoulder, frame.rightElbow)
+        return when {
+            left != null && right != null -> when {
+                abs(left.second - right.second) >= 0.12f -> if (left.second > right.second) left.first else right.first
+                else -> (left.first + right.first) / 2f
+            }
+            left != null -> left.first
+            right != null -> right.first
             else -> null
         }
     }

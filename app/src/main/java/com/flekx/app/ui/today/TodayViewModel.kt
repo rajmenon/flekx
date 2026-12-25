@@ -130,8 +130,7 @@ class TodayViewModel @Inject constructor(
     val healthConnectRepo: HealthConnectRepository,
 ) : ViewModel() {
 
-    private val today = LocalDate.now()
-    private val currentMonday = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+    private val currentDateFlow = MutableStateFlow(LocalDate.now())
     private val selection = MutableStateFlow(SelectionState())
     private val hcState = MutableStateFlow(
         HealthConnectUiState(availability = healthConnectRepo.checkAvailability()),
@@ -145,23 +144,27 @@ class TodayViewModel @Inject constructor(
         }
     }
 
-    private val weekDataFlow = combine(
-        selection,
-        nutritionDao.observeLogsInRange(
-            currentMonday.minusWeeks(12).toString(),
-            currentMonday.plusDays(6).toString(),
-        ),
-        workoutDao.observeSessionsWithSetsInRange(
-            currentMonday.minusWeeks(12).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
-            currentMonday.plusDays(7).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
-        ),
-        biometricsDao.observeHabitLogsInRange(
-            currentMonday.minusWeeks(12).toString(),
-            currentMonday.plusDays(6).toString(),
-        ),
-        biometricsDao.observeMetricsForYear(today.year.toString()),
-    ) { sel, foodLogs, sessionsWithSets, habitLogs, yearMetrics ->
-        WeekBundle(sel, foodLogs, sessionsWithSets, habitLogs, yearMetrics)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val weekDataFlow = currentDateFlow.flatMapLatest { today ->
+        val currentMonday = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        combine(
+            selection,
+            nutritionDao.observeLogsInRange(
+                currentMonday.minusWeeks(12).toString(),
+                currentMonday.plusDays(6).toString(),
+            ),
+            workoutDao.observeSessionsWithSetsInRange(
+                currentMonday.minusWeeks(12).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
+                currentMonday.plusDays(7).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
+            ),
+            biometricsDao.observeHabitLogsInRange(
+                currentMonday.minusWeeks(12).toString(),
+                currentMonday.plusDays(6).toString(),
+            ),
+            biometricsDao.observeMetricsForYear(today.year.toString()),
+        ) { sel, foodLogs, sessionsWithSets, habitLogs, yearMetrics ->
+            WeekBundle(today, currentMonday, sel, foodLogs, sessionsWithSets, habitLogs, yearMetrics)
+        }
     }
 
     val uiState: StateFlow<TodayUiState> = combine(
@@ -179,6 +182,8 @@ class TodayViewModel @Inject constructor(
             PrefsBundle(unit, stepGoal, lastHcSync, hc.copy(preferredSource = preferredSource))
         },
     ) { bundle, target, recentMetrics, (program, templates), prefs ->
+        val today = bundle.today
+        val currentMonday = bundle.currentMonday
         val sel = bundle.sel
         val weekMonday = currentMonday.plusWeeks(sel.weekOffset.toLong())
         val weekSunday = weekMonday.plusDays(6)
@@ -298,6 +303,16 @@ class TodayViewModel @Inject constructor(
         refreshHealthConnectState(autoSyncIfGranted = true)
     }
 
+    fun refreshCurrentDateIfNeeded() {
+        val now = LocalDate.now()
+        if (now != currentDateFlow.value) {
+            currentDateFlow.value = now
+            if (selection.value.weekOffset == 0) {
+                selection.update { it.copy(selectedDayIndex = now.dayOfWeek.value - 1) }
+            }
+        }
+    }
+
     fun selectDay(index: Int) {
         selection.update { it.copy(selectedDayIndex = index.coerceIn(0, 6)) }
     }
@@ -311,6 +326,7 @@ class TodayViewModel @Inject constructor(
     }
 
     fun nextWeek() {
+        val today = currentDateFlow.value
         selection.update {
             val next = (it.weekOffset + 1).coerceAtMost(0)
             val nextDay = if (next == 0) today.dayOfWeek.value - 1 else it.selectedDayIndex
@@ -319,6 +335,7 @@ class TodayViewModel @Inject constructor(
     }
 
     fun backToThisWeek() {
+        val today = currentDateFlow.value
         selection.update {
             it.copy(weekOffset = 0, selectedDayIndex = today.dayOfWeek.value - 1)
         }
@@ -358,6 +375,7 @@ class TodayViewModel @Inject constructor(
         viewModelScope.launch {
             val unit = uiState.value.weightUnit
             val weightKg = UnitConverter.fromDisplayWeight(displayWeight, unit)
+            val today = currentDateFlow.value
             val selectedDate = uiState.value.selectedDay?.date
             val targetDate = if (selectedDate != null && !selectedDate.isAfter(today)) {
                 selectedDate.toString()
@@ -466,6 +484,7 @@ class TodayViewModel @Inject constructor(
 
     fun logManualSteps(steps: Int) {
         if (steps < 0) return
+        val today = currentDateFlow.value
         val selectedDate = uiState.value.selectedDay?.date
         val targetDate = if (selectedDate != null && !selectedDate.isAfter(today)) {
             selectedDate.toString()
@@ -484,6 +503,7 @@ class TodayViewModel @Inject constructor(
     fun logManualPushUps(setReps: List<Int>) {
         val cleanSets = setReps.filter { it > 0 }
         if (cleanSets.isEmpty()) return
+        val today = currentDateFlow.value
         val selectedDate = uiState.value.selectedDay?.date
         val targetDate = if (selectedDate != null && !selectedDate.isAfter(today)) {
             selectedDate
@@ -638,6 +658,8 @@ class TodayViewModel @Inject constructor(
     }
 
     private data class WeekBundle(
+        val today: LocalDate,
+        val currentMonday: LocalDate,
         val sel: SelectionState,
         val foodLogs: List<com.flekx.app.data.local.entity.FoodLogEntryEntity>,
         val sessionsWithSets: List<SessionWithSets>,
